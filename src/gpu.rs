@@ -81,7 +81,7 @@ impl AppInfo {
     ) {
         // add params
         let workgroups = if wgs == 0 {
-            device.limits().max_compute_workgroup_size_x
+            device.limits().max_compute_workgroups_per_dimension
         } else {
             wgs
         };

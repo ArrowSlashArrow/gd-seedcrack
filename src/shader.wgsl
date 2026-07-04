@@ -58,12 +58,12 @@ fn crack_seed(seed: U64) -> bool {
 
     var index = 0u;
     while index < arrayLength(&criteria) {
+        seed_clone = next_seed(seed_clone);
         if criteria[index].target_group != -1
             && !check_object(seed_clone, index) {
             return false;
         }
 
-        seed_clone = next_seed(seed_clone);
         index = index + 1;
     }
     return true;
@@ -103,8 +103,7 @@ fn check_seed_advanced_random(seed: U64, c_index: u32) -> i32 {
 }
 
 fn fast_rand_bits_norm(seed: U64) -> f32 {
-    let next = next_seed(seed);
-    let bits = (next.lo >> 16u) & 0x7fffu;
+    let bits = (seed.lo >> 16u) & 0x7fffu;
     return f32(bits) / 32767.0;
 }
 
