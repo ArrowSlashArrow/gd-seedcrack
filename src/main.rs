@@ -1,28 +1,117 @@
-use crate::{
-    appinfo::{AppInfo, STATUS_TEMPLATE},
-    seed::generate_criteria_from_gmd,
+use std::fs;
+
+use crate::{appinfo::AppInfo, seed::generate_criteria_from_gmd};
+
+use clap::Parser;
+use gdlib::cclocallevels::{
+    gdlevel::GDLevel,
+    gdobj::{
+        ids::{objects::TRIGGER_ADVANCED_RANDOM, properties::RANDOM_PROBABILITIES_LIST},
+        structs::GDValue,
+    },
 };
+use serde::Deserialize;
 
 pub mod appinfo;
+pub mod gpu;
 pub mod seed;
 
+#[derive(Parser, Debug)]
+#[command(version, about)]
+/// A program to crack the seed for a GD Level.
+struct Args {
+    /// Path to the level config file which contains the path to the level .gmd and the criteria
+    level_cfg: String,
+
+    #[arg(short, long, default_value_t = 0)]
+    /// Starting seed to check.
+    start_seed: u64,
+
+    #[arg(short, long, default_value_t = 1000000)]
+    /// How many seeds to check in total.
+    check_seeds: u64,
+
+    #[arg(short, long, default_value_t = false)]
+    /// Immediately returns a seed when one is found. Otherwise, all seeds are checked.
+    terminate_on_find: bool,
+
+    #[arg(short, long, default_value_t = false)]
+    /// Uses the GPU for faster seed cracking.
+    gpu: bool,
+
+    #[arg(short, long, default_value_t = false)]
+    /// Display info about the level. Useful for finding seed cracking criteria.
+    info: bool,
+
+    #[arg(short, long, default_value_t = -1)]
+    /// Number of criteria to use for the search. When -1, all criteria will be used.
+    /// When greater than -1, criteria up to the index of this value will be used.
+    num_criteria: i32,
+}
+
+#[derive(Deserialize)]
+struct LevelConfig {
+    criteria: Vec<i16>,
+    level: String,
+}
+
 fn main() {
-    // the group we want spawned for each trigger
-    // -1: any group is fine
-    // 0: ignore this trigger because it never triggers
-    let criteria = generate_criteria_from_gmd(
-        "Chompstep.gmd",
-        vec![
-            // important note on index 3: even though it updates the seed, leaving it at 0 and not -1
-            // produces correct results. this is black magic at its finest as this goes against all logic.
-            2, 0, 2, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2,
-            2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-        ],
-    );
-    println!("{}", STATUS_TEMPLATE);
-    let mut appinfo = AppInfo::new(145_000_000_000, 100_000_000_000, true);
-    appinfo.run(&criteria[..36]);
+    let args = Args::parse();
+    let cfg: LevelConfig = serde_json::from_slice(&fs::read(args.level_cfg).unwrap()[..]).unwrap();
+
+    if args.info {
+        print_level_info(&cfg.level);
+        return;
+    }
+
+    let criteria = generate_criteria_from_gmd(&cfg.level, cfg.criteria);
+
+    let mut appinfo = AppInfo::new(args.start_seed, args.check_seeds, args.terminate_on_find);
+    let criteria_slice = match args.num_criteria {
+        -1 => &criteria[..],
+        n if n > -1 && (n as usize) < criteria.len() => &criteria[..(n as usize + 1)],
+        _ => panic!("Invalid number of criteria!"),
+    };
+
+    if args.gpu {
+        if let Err(e) = appinfo.run_gpu(criteria_slice) {
+            println!("{e}");
+            return;
+        }
+    } else {
+        appinfo.run_cpu(criteria_slice);
+    }
+
     appinfo.update_status();
 
     println!("Found seeds: {:?}", appinfo.found_seeds);
+}
+
+fn print_level_info(level: &String) {
+    let level = GDLevel::from_gmd(level);
+    if let Err(e) = level {
+        println!("Couldn't read level! {e}");
+        return;
+    }
+    let mut l = level.unwrap();
+    l.decrypt_level_data().unwrap();
+
+    let objs = l.get_objects_mut().unwrap();
+    objs.retain(|o| o.id == TRIGGER_ADVANCED_RANDOM && o.config.pos.0 > 0.0);
+    objs.sort_by(|a, b| a.config.pos.0.total_cmp(&b.config.pos.0));
+
+    for obj in objs {
+        let plist = match obj.get_property(RANDOM_PROBABILITIES_LIST) {
+            Some(GDValue::ProbabilitiesList(p)) => p
+                .iter()
+                .map(|(g, c)| format!("group {g} with {c} chance"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "[None]".to_string(),
+        };
+        println!(
+            "Found adv rand trigger @ {:?} with chances: {plist}",
+            obj.config.pos,
+        )
+    }
 }

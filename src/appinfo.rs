@@ -9,21 +9,22 @@ use crate::seed::{Criterion, crack_seed};
 pub const STATUS_TEMPLATE: &str = "
 Checked seeds: [0] / [0.5] ([1]%)      \x1b[0K
 Current seed:  [2]               \x1b[0K
+Found seeds:   [2.4]             \x1b[0K
 Seeds / sec:   [2.5]             \x1b[0K
 Time spent checking: [3]         \x1b[0K
 Estimated time left: [4]         \x1b[0K";
 
-const FRAME_TIME: Duration = Duration::from_millis(30);
+pub const FRAME_TIME: Duration = Duration::from_millis(0);
 
 #[derive(Debug, Clone)]
 pub struct AppInfo {
-    curr_seed: u64,
-    seed_count: u64,
-    total_seed_count: u64,
-    end_seed: u64,
+    pub curr_seed: u64,
+    pub seed_count: u64,
+    pub total_seed_count: u64,
+    pub end_seed: u64,
     pub found_seeds: Vec<u64>,
-    terminate_on_find: bool,
-    start_time: Instant,
+    pub terminate_on_find: bool,
+    pub start_time: Instant,
 }
 
 impl AppInfo {
@@ -38,13 +39,16 @@ impl AppInfo {
             start_time: Instant::now(),
         }
     }
-    pub fn run(&mut self, criteria: &[Criterion]) {
+    /// Run the seed checker on the CPU
+    pub fn run_cpu(&mut self, criteria: &[Criterion]) {
+        // print it to make enough space on the tty to do so
+        // otherwise the status will be written on top of previous text
+        print!("{}", STATUS_TEMPLATE);
         let mut previous_status_update = Instant::now();
 
         // then try all of the seeds
         while self.curr_seed <= self.end_seed {
             if crack_seed(self.curr_seed, criteria) {
-                println!("found seed: {}", self.curr_seed);
                 self.found_seeds.push(self.curr_seed);
                 if self.terminate_on_find {
                     return;
@@ -68,14 +72,15 @@ impl AppInfo {
         let elapsed_time = self.start_time.elapsed().as_millis() as f64 / 1_000.0;
         let seed_progress = self.seed_count as f64 / self.total_seed_count as f64;
 
-        print!("\x1b[{}F", chars.len() + 1);
-        println!(
+        print!("\x1b[{}F", chars.len());
+        print!(
             "{}",
             STATUS_TEMPLATE
                 .replace("[0]", &int_commas(self.seed_count))
                 .replace("[0.5]", &int_commas(self.total_seed_count))
                 .replace("[1]", &format!("{:.2}", seed_progress as f64 * 100.0))
                 .replace("[2]", &self.curr_seed.to_string())
+                .replace("[2.4]", &self.found_seeds.len().to_string())
                 .replace(
                     "[2.5]",
                     &int_commas((self.seed_count as f64 / elapsed_time) as u64)
