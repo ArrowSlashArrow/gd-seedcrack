@@ -13,6 +13,8 @@ use crate::{
     seed::Criterion,
 };
 
+const WORKGROUP_SIZE: u32 = 256;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Prob {
@@ -26,7 +28,6 @@ pub struct GPUCriterion {
     pub plist: [Prob; 4],
     pub plist_len: u32,
     pub target_group: i32,
-    pub _pad: [u32; 2], // pad to 16 byte alignment
 }
 
 #[repr(C)]
@@ -51,13 +52,12 @@ impl Into<GPUCriterion> for Criterion {
             plist: plist,
             plist_len: self.plist.len() as u32,
             target_group: self.target_group as i32,
-            _pad: [0u32; 2],
         }
     }
 }
 
 impl AppInfo {
-    pub fn run_gpu(&mut self, criteria: &[Criterion]) -> Result<()> {
+    pub fn run_gpu(&mut self, criteria: &[Criterion], workgroups: u32) -> Result<()> {
         print!("Initializing GPU... ");
         let gpu_criteria = criteria
             .iter()
@@ -67,16 +67,26 @@ impl AppInfo {
 
         println!("ok");
 
-        self.crack_seed_gpu(&device, &queue, &gpu_criteria[..]);
+        self.crack_seed_gpu(&device, &queue, &gpu_criteria[..], workgroups);
 
         Ok(())
     }
 
-    fn crack_seed_gpu(&mut self, device: &Device, queue: &Queue, gpu_criteria: &[GPUCriterion]) {
+    fn crack_seed_gpu(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        gpu_criteria: &[GPUCriterion],
+        wgs: u32,
+    ) {
         // add params
-        const WORKGROUP_SIZE: u32 = 256;
-        const NUM_WORKGROUPS: u32 = 65535; // tune this
-        const THREADS_PER_ROUND: u64 = (WORKGROUP_SIZE * NUM_WORKGROUPS) as u64;
+        let workgroups = if wgs == 0 {
+            device.limits().max_compute_workgroup_size_x
+        } else {
+            wgs
+        };
+        println!("Using {workgroups} workgroups.");
+        let threads_per_round: u64 = (WORKGROUP_SIZE * workgroups) as u64;
 
         let module = device.create_shader_module(include_wgsl!("shader.wgsl"));
 
@@ -93,13 +103,13 @@ impl AppInfo {
         });
         let output_data_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("output_data_buffer"),
-            size: THREADS_PER_ROUND * 4, // int per thread: 0 if unsuccessful, x.id if successful
+            size: threads_per_round * 4, // int per thread: 0 if unsuccessful, x.id if successful
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let download_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("download_buffer"),
-            size: THREADS_PER_ROUND * 4, // int per thread: 0 if unsuccessful, x.id if successful
+            size: threads_per_round * 4, // int per thread: 0 if unsuccessful, x.id if successful
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -114,7 +124,9 @@ impl AppInfo {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         // This is the size of a single element in the buffer.
-                        min_binding_size: Some(NonZeroU64::new(6).unwrap()),
+                        min_binding_size: Some(
+                            NonZeroU64::new(std::mem::size_of::<GPUCriterion>() as u64).unwrap(),
+                        ),
                         has_dynamic_offset: false,
                     },
                     count: None,
@@ -126,7 +138,7 @@ impl AppInfo {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         // This is the size of a single element in the buffer.
-                        min_binding_size: Some(NonZeroU64::new(6).unwrap()),
+                        min_binding_size: Some(NonZeroU64::new(4).unwrap()),
                         has_dynamic_offset: false,
                     },
                     count: None,
@@ -138,7 +150,7 @@ impl AppInfo {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         // This is the size of a single element in the buffer.
-                        min_binding_size: Some(NonZeroU64::new(4).unwrap()),
+                        min_binding_size: Some(NonZeroU64::new(8).unwrap()),
                         has_dynamic_offset: false,
                     },
                     count: None,
@@ -175,7 +187,7 @@ impl AppInfo {
             label: None,
             layout: Some(&pipeline_layout),
             module: &module,
-            entry_point: Some("check_seed"),
+            entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -202,7 +214,7 @@ impl AppInfo {
 
                 compute_pass.set_pipeline(&pipeline);
                 compute_pass.set_bind_group(0, &bind_group, &[]);
-                compute_pass.dispatch_workgroups(NUM_WORKGROUPS, 1, 1);
+                compute_pass.dispatch_workgroups(workgroups, 1, 1);
             }
 
             encoder.copy_buffer_to_buffer(
@@ -210,7 +222,7 @@ impl AppInfo {
                 0,
                 &download_buffer,
                 0,
-                THREADS_PER_ROUND * 4,
+                threads_per_round * 4,
             );
             queue.submit([encoder.finish()]);
 
@@ -229,10 +241,10 @@ impl AppInfo {
             map_result.unwrap();
 
             let data = slice.get_mapped_range().unwrap();
-            let results: &[u32] = &bytemuck::allocation::pod_collect_to_vec(&data);
+            let results: &[i32] = &bytemuck::allocation::pod_collect_to_vec(&data);
 
             for result in results {
-                if *result != 0 {
+                if *result != -1 {
                     // found candidate seed
                     let this_seed = self.curr_seed + *result as u64;
                     self.found_seeds.push(this_seed);
@@ -250,8 +262,8 @@ impl AppInfo {
                 self.update_status();
             }
 
-            self.curr_seed += THREADS_PER_ROUND as u64;
-            self.seed_count += THREADS_PER_ROUND as u64;
+            self.curr_seed += threads_per_round as u64;
+            self.seed_count += threads_per_round as u64;
         }
     }
 

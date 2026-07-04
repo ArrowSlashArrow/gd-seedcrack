@@ -47,6 +47,10 @@ struct Args {
     /// Number of criteria to use for the search. When -1, all criteria will be used.
     /// When greater than -1, criteria up to the index of this value will be used.
     num_criteria: i32,
+
+    #[arg(short, long, default_value_t = 0)]
+    /// Number of workgroups to use in GPU mode. Defaults to using the GPU's upper limit.
+    workgroups: u32,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +78,7 @@ fn main() {
     };
 
     if args.gpu {
-        if let Err(e) = appinfo.run_gpu(criteria_slice) {
+        if let Err(e) = appinfo.run_gpu(criteria_slice, args.workgroups) {
             println!("{e}");
             return;
         }

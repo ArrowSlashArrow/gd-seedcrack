@@ -14,7 +14,7 @@ Seeds / sec:   [2.5]             \x1b[0K
 Time spent checking: [3]         \x1b[0K
 Estimated time left: [4]         \x1b[0K";
 
-pub const FRAME_TIME: Duration = Duration::from_millis(0);
+pub const FRAME_TIME: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Clone)]
 pub struct AppInfo {
