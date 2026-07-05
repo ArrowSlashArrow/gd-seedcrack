@@ -1,6 +1,7 @@
 @group(0) @binding(0) var<storage, read> criteria: array<Criterion>;
 @group(0) @binding(1) var<storage, read_write> output: array<i32>;
 @group(0) @binding(2) var<storage, read> params: array<U64>;
+@group(0) @binding(3) var<storage, read_write> found_count: atomic<u32>;
 
 const LCG_MULTIPLIER = U64(0, 214013);
 const LCG_CONSTANT = U64(0, 2531011);
@@ -113,8 +114,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     // seed is base + id.x
     let seed = add_u64(params[0], U64(0, i));
     if crack_seed(seed) {
-        output[i] = i32(id.x);
-    } else {
-        output[i] = -1;
+        let slot = atomicAdd(&found_count, 1u);
+        output[slot] = i32(id.x);
     }
 }

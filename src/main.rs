@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, path::Path};
 
 use crate::{appinfo::AppInfo, seed::generate_criteria_from_gmd};
 
@@ -51,6 +51,10 @@ struct Args {
     #[arg(short, long, default_value_t = 0)]
     /// Number of workgroups to use in GPU mode. Defaults to using the GPU's upper limit.
     workgroups: u32,
+
+    #[arg(short, long, default_value_t = false)]
+    /// Pass seed through LCG once before sending to seed cracker
+    pass_once: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,14 +65,21 @@ struct LevelConfig {
 
 fn main() {
     let args = Args::parse();
-    let cfg: LevelConfig = serde_json::from_slice(&fs::read(args.level_cfg).unwrap()[..]).unwrap();
+    let cfg: LevelConfig = serde_json::from_slice(&fs::read(&args.level_cfg).unwrap()[..]).unwrap();
 
     if args.info {
         print_level_info(&cfg.level);
         return;
     }
 
-    let criteria = generate_criteria_from_gmd(&cfg.level, cfg.criteria);
+    let level_path = Path::new(&args.level_cfg)
+        .parent()
+        .unwrap()
+        .join(&Path::new(&cfg.level));
+
+    // println!("level path: {level_path:?}");
+
+    let criteria = generate_criteria_from_gmd(&level_path.to_string_lossy(), cfg.criteria);
 
     let mut appinfo = AppInfo::new(args.start_seed, args.check_seeds, args.terminate_on_find);
     let criteria_slice = match args.num_criteria {
@@ -78,12 +89,12 @@ fn main() {
     };
 
     if args.gpu {
-        if let Err(e) = appinfo.run_gpu(criteria_slice, args.workgroups) {
+        if let Err(e) = appinfo.run_gpu(criteria_slice, args.workgroups, args.pass_once) {
             println!("{e}");
             return;
         }
     } else {
-        appinfo.run_cpu(criteria_slice);
+        appinfo.run_cpu(criteria_slice, args.pass_once);
     }
 
     appinfo.update_status();

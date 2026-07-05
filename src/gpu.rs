@@ -2,8 +2,9 @@ use std::{num::NonZeroU64, time::Instant};
 
 use anyhow::{Result, anyhow};
 use wgpu::{
-    BufferUsages, Device, DownlevelFlags, ExperimentalFeatures, Features, Instance,
-    InstanceDescriptor, Limits, Queue, RequestAdapterOptions, include_wgsl,
+    BindGroup, Buffer, BufferUsages, BufferView, ComputePipeline, Device, DownlevelFlags,
+    ExperimentalFeatures, Features, Instance, InstanceDescriptor, Limits, Queue,
+    RequestAdapterOptions, include_wgsl,
     util::{BufferInitDescriptor, DeviceExt},
     wgt::DeviceDescriptor,
 };
@@ -38,6 +39,18 @@ pub struct Params {
     pub _pad: [u32; 2],
 }
 
+struct RoundBuffers {
+    params: Buffer,
+    output: Buffer,
+    download: Buffer,
+    found_count: Buffer,
+    found_count_dl: Buffer,
+    bind_group: BindGroup,
+    pipeline: ComputePipeline,
+    threads_per_round: u64,
+    prev_base_seed: u64,
+}
+
 impl Into<GPUCriterion> for Criterion {
     fn into(self) -> GPUCriterion {
         let mut plist = [Prob::default(); 4];
@@ -57,7 +70,12 @@ impl Into<GPUCriterion> for Criterion {
 }
 
 impl AppInfo {
-    pub fn run_gpu(&mut self, criteria: &[Criterion], workgroups: u32) -> Result<()> {
+    pub fn run_gpu(
+        &mut self,
+        criteria: &[Criterion],
+        workgroups: u32,
+        pass_once: bool,
+    ) -> Result<()> {
         print!("Initializing GPU... ");
         let gpu_criteria = criteria
             .iter()
@@ -67,7 +85,7 @@ impl AppInfo {
 
         println!("ok");
 
-        self.crack_seed_gpu(&device, &queue, &gpu_criteria[..], workgroups);
+        self.crack_seed_gpu(&device, &queue, &gpu_criteria[..], workgroups, pass_once);
 
         Ok(())
     }
@@ -78,6 +96,7 @@ impl AppInfo {
         queue: &Queue,
         gpu_criteria: &[GPUCriterion],
         wgs: u32,
+        pass_once: bool,
     ) {
         // add params
         let workgroups = if wgs == 0 {
@@ -88,18 +107,162 @@ impl AppInfo {
         println!("Using {workgroups} workgroups.");
         let threads_per_round: u64 = (WORKGROUP_SIZE * workgroups) as u64;
 
-        let module = device.create_shader_module(include_wgsl!("shader.wgsl"));
+        let module = match pass_once {
+            false => device.create_shader_module(include_wgsl!("shader.wgsl")),
+            true => device.create_shader_module(include_wgsl!("shader_pass_once.wgsl")),
+        };
 
+        let mut buffers1 = self.init_bind_group(threads_per_round, device, gpu_criteria, &module);
+        let mut buffers2 = self.init_bind_group(threads_per_round, device, gpu_criteria, &module);
+
+        self.dispatch_workgroups(&mut buffers1, device, queue, workgroups);
+        let mut dispatch_group1 = false;
+
+        print!("{}", STATUS_TEMPLATE);
+        let mut previous_status_update = Instant::now();
+        while self.curr_seed <= self.end_seed {
+            if dispatch_group1 {
+                self.dispatch_workgroups(&mut buffers1, device, queue, workgroups);
+            } else {
+                self.dispatch_workgroups(&mut buffers2, device, queue, workgroups);
+            }
+
+            /* ignore this because it hasn't been refactored yet */
+            /* but also don't, since idk how i would refactor this with my current setup */
+
+            if if dispatch_group1 {
+                self.process_results(&mut buffers2, device)
+            } else {
+                self.process_results(&mut buffers1, device)
+            } {
+                return;
+            }
+
+            dispatch_group1 = !dispatch_group1;
+
+            if previous_status_update.elapsed() > FRAME_TIME {
+                previous_status_update = Instant::now();
+                self.update_status();
+            }
+        }
+
+        if if dispatch_group1 {
+            self.process_results(&mut buffers2, device)
+        } else {
+            self.process_results(&mut buffers1, device)
+        } {
+            return;
+        }
+    }
+
+    fn download_buffer(&mut self, buffer: &Buffer, device: &Device) -> BufferView {
+        let slice = buffer.slice(..);
+        let (tx, rx) = futures_intrusive::channel::shared::oneshot_channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+        device
+            .poll(wgpu::wgt::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+
+        // now *finally* we can read the GPU output
+        let map_result = pollster::block_on(rx.receive()).unwrap();
+        map_result.unwrap();
+
+        let data = slice.get_mapped_range().unwrap();
+        data
+    }
+
+    /// Returns true if a candidate seed was found
+    fn process_results(&mut self, buffers: &mut RoundBuffers, device: &Device) -> bool {
+        let count_buf = self.download_buffer(&buffers.found_count_dl, device);
+        let count = bytemuck::cast_slice::<u8, u32>(&count_buf)[0];
+
+        drop(count_buf);
+        buffers.found_count_dl.unmap();
+
+        if count > 0 {
+            let data = self.download_buffer(&buffers.download, device);
+            for result in &bytemuck::cast_slice::<u8, i32>(&data)[..count as usize] {
+                // found candidate seed
+                let this_seed = buffers.prev_base_seed + *result as u64;
+                self.found_seeds.push(this_seed);
+                if self.terminate_on_find {
+                    return true;
+                }
+            }
+
+            drop(data);
+            buffers.download.unmap();
+        }
+
+        false
+    }
+
+    fn dispatch_workgroups(
+        &mut self,
+        buffers: &mut RoundBuffers,
+        device: &Device,
+        queue: &Queue,
+        workgroups: u32,
+    ) {
+        // send the base seed for all threads
+        let params = Params {
+            start_seed_hi: (self.curr_seed & 0xFFFFFFFF) as u32,
+            start_seed_lo: (self.curr_seed >> 32) as u32,
+            _pad: [0u32; 2],
+        };
+        queue.write_buffer(&buffers.params, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&buffers.found_count, 0, bytemuck::bytes_of(&0));
+
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+
+        {
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: None,
+            });
+
+            compute_pass.set_pipeline(&buffers.pipeline);
+            compute_pass.set_bind_group(0, &buffers.bind_group, &[]);
+            compute_pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+
+        encoder.copy_buffer_to_buffer(
+            &buffers.output,
+            0,
+            &buffers.download,
+            0,
+            buffers.threads_per_round * 4,
+        );
+        encoder.copy_buffer_to_buffer(&buffers.found_count, 0, &buffers.found_count_dl, 0, 4);
+        queue.submit([encoder.finish()]);
+
+        buffers.prev_base_seed = self.curr_seed;
+
+        self.curr_seed += buffers.threads_per_round as u64;
+        self.seed_count += buffers.threads_per_round as u64;
+    }
+
+    fn init_bind_group(
+        &mut self,
+        threads_per_round: u64,
+        device: &Device,
+        gpu_criteria: &[GPUCriterion],
+        module: &wgpu::ShaderModule,
+    ) -> RoundBuffers {
         let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params_buffer"),
             size: std::mem::size_of::<Params>() as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let criteria_buf = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("criteria_buf"),
             contents: bytemuck::cast_slice(&gpu_criteria),
-            usage: BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE,
         });
         let output_data_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("output_data_buffer"),
@@ -110,6 +273,22 @@ impl AppInfo {
         let download_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("download_buffer"),
             size: threads_per_round * 4, // int per thread: 0 if unsuccessful, x.id if successful
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let found_count_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("found_count_buffer"),
+            size: 4, // one u32
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let found_count_dl_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("found_count_dl_buffer"),
+            size: 4, // one u32
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -155,6 +334,18 @@ impl AppInfo {
                     },
                     count: None,
                 },
+                // found count buffer
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        // This is the size of a single element in the buffer.
+                        min_binding_size: Some(NonZeroU64::new(4).unwrap()),
+                        has_dynamic_offset: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -174,6 +365,10 @@ impl AppInfo {
                     binding: 2,
                     resource: params_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: found_count_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -192,78 +387,16 @@ impl AppInfo {
             cache: None,
         });
 
-        print!("{}", STATUS_TEMPLATE);
-        let mut previous_status_update = Instant::now();
-        while self.curr_seed <= self.end_seed {
-            // send the base seed for all threads
-            let params = Params {
-                start_seed_hi: (self.curr_seed & 0xFFFFFFFF) as u32,
-                start_seed_lo: (self.curr_seed >> 32) as u32,
-                _pad: [0u32; 2],
-            };
-            queue.write_buffer(&params_buffer, 0, bytemuck::bytes_of(&params));
-
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-
-            {
-                let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: None,
-                    timestamp_writes: None,
-                });
-
-                compute_pass.set_pipeline(&pipeline);
-                compute_pass.set_bind_group(0, &bind_group, &[]);
-                compute_pass.dispatch_workgroups(workgroups, 1, 1);
-            }
-
-            encoder.copy_buffer_to_buffer(
-                &output_data_buffer,
-                0,
-                &download_buffer,
-                0,
-                threads_per_round * 4,
-            );
-            queue.submit([encoder.finish()]);
-
-            let slice = download_buffer.slice(..);
-            let (tx, rx) = futures_intrusive::channel::shared::oneshot_channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
-            device
-                .poll(wgpu::wgt::PollType::Wait {
-                    submission_index: None,
-                    timeout: None,
-                })
-                .unwrap();
-
-            // now *finally* we can read the GPU output
-            let map_result = pollster::block_on(rx.receive()).unwrap();
-            map_result.unwrap();
-
-            let data = slice.get_mapped_range().unwrap();
-            let results: &[i32] = &bytemuck::allocation::pod_collect_to_vec(&data);
-
-            for result in results {
-                if *result != -1 {
-                    // found candidate seed
-                    let this_seed = self.curr_seed + *result as u64;
-                    self.found_seeds.push(this_seed);
-                    if self.terminate_on_find {
-                        return;
-                    }
-                }
-            }
-
-            drop(data);
-            download_buffer.unmap();
-
-            if previous_status_update.elapsed() > FRAME_TIME {
-                previous_status_update = Instant::now();
-                self.update_status();
-            }
-
-            self.curr_seed += threads_per_round as u64;
-            self.seed_count += threads_per_round as u64;
+        RoundBuffers {
+            params: params_buffer,
+            output: output_data_buffer,
+            download: download_buffer,
+            found_count: found_count_buffer,
+            found_count_dl: found_count_dl_buffer,
+            bind_group,
+            pipeline,
+            threads_per_round,
+            prev_base_seed: 0, // will get written to upon dispatch
         }
     }
 

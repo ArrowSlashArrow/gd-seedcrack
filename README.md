@@ -3,7 +3,7 @@ A seed cracker for GD levels. This program requires Rust v1.88 or higher to comp
 
 ## config files
 This program requires a config file to run. This file must be a JSON file and contain only these two fields:
-- `level`: The path to the level's .gmd from the current working directory.
+- `level`: The path to the level's .gmd relative to the config file.
 - `criteria`: The criteria by which to crack a seed. To find the criteria you need, see the following steps:
 
 ## criteria
@@ -48,3 +48,6 @@ Now, we end up with the following criteria, which we can insert into the config 
 [2, 0, 2, 0, -1, 2, 2, ...]
 ```
 This is the same list of criteria as in `chompstep.json`, which was used to crack the seed for Chompstep, a notoriously RNG-heavy level.
+
+> [!NOTE]
+> For speed reasons, this program will not process triggers with more than 4 groups on the GPU. 

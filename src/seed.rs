@@ -65,13 +65,13 @@ pub fn crack_seed(seed: u64, criteria: &[Criterion]) -> bool {
 
 fn check_object(seed: u64, probabilities: &Vec<(i16, i32)>, expected_group: i16) -> bool {
     match check_seed_advanced_random(seed, &probabilities) {
-        Some(Group::Regular(g)) => g == expected_group,
+        Some(g) => g == expected_group,
         _ => false, // this should never be hit since all of the triggers have set groups
     }
 }
 
 // use check_seed_advanced_random from gdlib
-pub fn check_seed_advanced_random(seed: u64, prob_list: &Vec<(i16, i32)>) -> Option<Group> {
+pub fn check_seed_advanced_random(seed: u64, prob_list: &Vec<(i16, i32)>) -> Option<i16> {
     let total_chance: i32 = prob_list.iter().map(|(_, chance)| chance).sum();
     let accumulated_chance_threshold =
         (fast_rand_bits_norm(seed) as f32 * total_chance as f32) as i32;
@@ -84,7 +84,7 @@ pub fn check_seed_advanced_random(seed: u64, prob_list: &Vec<(i16, i32)>) -> Opt
             buf_ptr += 1;
             accumulated_chance = accumulated_chance + prob_list[buf_ptr].1;
         }
-        Some(Group::Regular(prob_list[buf_ptr].0))
+        Some(prob_list[buf_ptr].0)
     } else {
         None
     }

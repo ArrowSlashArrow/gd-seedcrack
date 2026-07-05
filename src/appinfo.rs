@@ -3,6 +3,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gdlib::core::rand::next_seed;
+
 use crate::seed::{Criterion, crack_seed};
 
 // \x1b[0K is there to clear anything left on the right of that line
@@ -40,7 +42,7 @@ impl AppInfo {
         }
     }
     /// Run the seed checker on the CPU
-    pub fn run_cpu(&mut self, criteria: &[Criterion]) {
+    pub fn run_cpu(&mut self, criteria: &[Criterion], pass_once: bool) {
         // print it to make enough space on the tty to do so
         // otherwise the status will be written on top of previous text
         print!("{}", STATUS_TEMPLATE);
@@ -48,7 +50,13 @@ impl AppInfo {
 
         // then try all of the seeds
         while self.curr_seed <= self.end_seed {
-            if crack_seed(self.curr_seed, criteria) {
+            if crack_seed(
+                match pass_once {
+                    false => self.curr_seed,
+                    true => next_seed(self.curr_seed),
+                },
+                criteria,
+            ) {
                 self.found_seeds.push(self.curr_seed);
                 if self.terminate_on_find {
                     return;
